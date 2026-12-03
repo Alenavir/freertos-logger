@@ -28,7 +28,7 @@ EventGroupHandle_t statusGroup;
 #define SENSOR_FAULT  (1 << 2)   // датчик не отвечает
 #define SD_FAIL_SIM   (1 << 3)   // имитация сбоя карты (команды f / r)
 
-// Счётчики (это числа, а не флаги, поэтому остаются переменными)
+// Счётчики 
 volatile uint32_t lostSamples = 0;
 volatile uint32_t writtenRows = 0;
 
@@ -38,7 +38,7 @@ volatile uint32_t sdErrors    = 0;   // сколько раз запись не 
 TaskHandle_t sensorHandle, sdHandle, displayHandle;
 
 const size_t   BLOCK_SIZE     = 512;
-const uint32_t MAX_FILE_BYTES = 20000;   // для опыта мало, в бою ~10 МБ
+const uint32_t MAX_FILE_BYTES = 20000; 
 const char*    CSV_HEADER     = "timestamp_ms,temperature,pressure\n";
 
 uint32_t fileIndex = 0;
@@ -131,6 +131,7 @@ void sdTask(void *pvParameters) {
   File file;
   char buf[BLOCK_SIZE + 64];
   size_t bufLen = 0;
+  uint32_t rowsInBuf = 0;      // сколько строк сейчас лежит в буфере
   uint32_t fileBytes = 0;
   bool fileOpen = false;
 
@@ -142,7 +143,7 @@ void sdTask(void *pvParameters) {
     checkConsole();
     esp_task_wdt_reset();
 
-    // 1. Если файл не открыт, пытаемся (пере)подключиться раз в 2 секунды
+    // Файл не открыт: очередь не читается, только пробуется переподключиться
     if (!fileOpen) {
       setSdError();
       if ((xTaskGetTickCount() - lastRetry) >= pdMS_TO_TICKS(2000)) {
@@ -152,52 +153,56 @@ void sdTask(void *pvParameters) {
         if (!simFail && SD.begin(SD_CS_PIN) && openNewFile(file)) {
           fileOpen  = true;
           fileBytes = 0;
-          bufLen    = 0;
           setSdOk();
           Serial.println("SD: запись возобновлена");
         } else {
           Serial.println("SD: нет карты, повтор через 2 с");
         }
       }
+      vTaskDelay(pdMS_TO_TICKS(100));   
+      continue;                         
     }
 
-    // 2. Ждём отсчёт
+    // Файл открыт: ждёт отсчёт и добавляет строку в буфер
     if (xQueueReceive(logQueue, &s, pdMS_TO_TICKS(200)) == pdTRUE) {
-      if (fileOpen) {
-        int n = snprintf(buf + bufLen, sizeof(buf) - bufLen, "%lu,%.2f,%.2f\n",
-                         (unsigned long)s.timestamp_ms, s.temperature, s.pressure);
-        if (n > 0) bufLen += n;
-        writtenRows++;
+      int n = snprintf(buf + bufLen, sizeof(buf) - bufLen, "%lu,%.2f,%.2f\n",
+                       (unsigned long)s.timestamp_ms, s.temperature, s.pressure);
+      if (n > 0) {
+        bufLen += n;
+        rowsInBuf++;
       }
     }
 
-    // 3. Буфер набрался, пишем блок
-    if (fileOpen && bufLen >= BLOCK_SIZE) {
+    // Буфер набрался, пишет блок
+    if (bufLen >= BLOCK_SIZE) {
       if (writeBlock(file, buf, bufLen)) {
-        fileBytes += bufLen;
+        fileBytes  += bufLen;
+        writtenRows += rowsInBuf; 
         bufLen = 0;
+        rowsInBuf = 0;
       } else {
         Serial.println("SD: ошибка записи!");
         sdErrors++;
         file.close();
         fileOpen = false;
         setSdError();
-        bufLen = 0;
+        // буфер НЕ сбрасывается: уйдёт в новый файл после переподключения
       }
     }
 
-    // 4. Ротация по размеру
+    // Ротация по размеру
     if (fileOpen && fileBytes >= MAX_FILE_BYTES) {
       file.close();
-      if (!openNewFile(file)) {
+      if (openNewFile(file)) {
+        fileBytes = 0;
+      } else {
         fileOpen = false;
         setSdError();
       }
-      fileBytes = 0;
     }
 
-    // 5. Периодический flush и статистика
-    if (fileOpen && (xTaskGetTickCount() - lastFlush) >= pdMS_TO_TICKS(5000)) {
+    // Периодический flush и статистика
+    if (fileOpen && (xTaskGetTickCount() - lastFlush) >= pdMS_TO_TICKS(2000)) {
       file.flush();
       lastFlush = xTaskGetTickCount();
       EventBits_t bits = xEventGroupGetBits(statusGroup);
@@ -274,7 +279,6 @@ void diagTask(void *pvParameters) {
   }
 }
 
-// ---------- Инициализация ----------
 void setup() {
   Serial.begin(115200);
   Wire.begin(21, 22);
